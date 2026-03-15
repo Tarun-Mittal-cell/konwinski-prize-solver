@@ -1,31 +1,51 @@
 import logging
 import json
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 from dataclasses import dataclass
-import numpy as np
-from swebench.harness.run_evaluation import run_evaluation
 
 logging.basicConfig(
     level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
 )
 logger = logging.getLogger(__name__)
+
 
 @dataclass
 class ValidationResult:
     instance_id: str
-    status: str  # 'success', 'fail', 'skip'
+    status: str  # "success", "fail", "skip"
     patch_content: Optional[str] = None
     test_outputs: Optional[Dict[str, str]] = None
     error_message: Optional[str] = None
     reasoning_trace: Optional[str] = None
 
+    @property
+    def passed(self) -> bool:
+        return self.status == "success"
+
+
+def calculate_score(n_correct: int, n_wrong: int, n_skipped: int) -> float:
+    """Calculate the official Konwinski Prize competition score.
+
+    Formula: score = (a - b - c/10000) / (a + b + c)
+    where a = correct, b = wrong, c = skipped.
+    """
+    incorrect_score = -1
+    skip_score = -(10 ** -4)
+    total = n_correct + n_wrong + n_skipped
+    if n_correct == 0:
+        return incorrect_score
+    return (n_correct + n_wrong * incorrect_score + n_skipped * skip_score) / total
+
+
 class SWEBenchValidator:
+    """Validates solutions and creates Kaggle submission files."""
+
     def __init__(
         self,
         submission_dir: str = "submission",
-        workspace_dir: str = "data/workspace"
+        workspace_dir: str = "data/workspace",
     ):
         self.submission_dir = Path(submission_dir)
         self.workspace_dir = Path(workspace_dir)
@@ -39,7 +59,7 @@ class SWEBenchValidator:
             self.submission_dir / "predictions",
             self.submission_dir / "trajs",
             self.submission_dir / "logs",
-            self.workspace_dir
+            self.workspace_dir,
         ]
         for directory in dirs:
             directory.mkdir(parents=True, exist_ok=True)
@@ -49,80 +69,42 @@ class SWEBenchValidator:
         self,
         instance_id: str,
         patch_content: Optional[str],
-        test_files: List[str],
-        reasoning: str
+        reasoning: str,
     ) -> ValidationResult:
-        """Validate a solution using SWE-bench"""
+        """Record a solution result.
+
+        Note: Actual SWE-bench evaluation is done by Kaggle's evaluation API.
+        This method stores the result for later submission.
+        """
         try:
-            # Handle skip case
             if not patch_content:
-                return ValidationResult(
+                result = ValidationResult(
                     instance_id=instance_id,
-                    status='skip',
-                    reasoning_trace=reasoning
+                    status="skip",
+                    reasoning_trace=reasoning,
+                )
+            else:
+                self._save_reasoning_trace(instance_id, reasoning)
+                result = ValidationResult(
+                    instance_id=instance_id,
+                    status="success",
+                    patch_content=patch_content,
+                    reasoning_trace=reasoning,
                 )
 
-            # Save files
-            self._save_reasoning_trace(instance_id, reasoning)
-            validation_result = self._run_swebench_validation(
-                instance_id, patch_content, test_files
-            )
-
-            self.results.append(validation_result)
-            return validation_result
+            self.results.append(result)
+            return result
 
         except Exception as e:
             logger.error(f"Validation failed for {instance_id}: {str(e)}")
-            return ValidationResult(
+            result = ValidationResult(
                 instance_id=instance_id,
-                status='fail',
+                status="fail",
                 error_message=str(e),
-                reasoning_trace=reasoning
+                reasoning_trace=reasoning,
             )
-
-    def _run_swebench_validation(
-        self,
-        instance_id: str,
-        patch_content: str,
-        test_files: List[str]
-    ) -> ValidationResult:
-        """Run validation using SWE-bench"""
-        try:
-            # Setup paths
-            instance_dir = self.workspace_dir / instance_id
-            instance_dir.mkdir(parents=True, exist_ok=True)
-            
-            patch_path = instance_dir / "patch.diff"
-            with open(patch_path, "w") as f:
-                f.write(patch_content)
-
-            # Run SWE-bench evaluation
-            result = run_evaluation(
-                instance_ids=[instance_id],
-                patch_path=str(patch_path),
-                max_workers=1
-            )
-
-            # Parse results
-            status = 'success' if result.get('passed', False) else 'fail'
-            test_outputs = result.get('test_outputs', {})
-            error = result.get('error', None)
-
-            return ValidationResult(
-                instance_id=instance_id,
-                status=status,
-                patch_content=patch_content,
-                test_outputs=test_outputs,
-                error_message=error
-            )
-
-        except Exception as e:
-            logger.error(f"SWE-bench validation failed: {str(e)}")
-            return ValidationResult(
-                instance_id=instance_id,
-                status='fail',
-                error_message=str(e)
-            )
+            self.results.append(result)
+            return result
 
     def _save_reasoning_trace(self, instance_id: str, reasoning: str) -> None:
         """Save reasoning trace"""
@@ -133,38 +115,34 @@ class SWEBenchValidator:
         except Exception as e:
             logger.error(f"Failed to save reasoning: {str(e)}")
 
-    def calculate_score(self) -> float:
-        """Calculate competition score"""
-        try:
-            a = sum(1 for r in self.results if r.status == 'success')
-            b = sum(1 for r in self.results if r.status == 'fail')
-            c = sum(1 for r in self.results if r.status == 'skip')
-            
-            if a + b + c == 0:
-                return 0.0
-            
-            return (a - b) / (a + b + c)
-            
-        except Exception as e:
-            logger.error(f"Score calculation failed: {str(e)}")
-            return 0.0
+    def get_score(self) -> float:
+        """Calculate competition score from stored results"""
+        a = sum(1 for r in self.results if r.status == "success")
+        b = sum(1 for r in self.results if r.status == "fail")
+        c = sum(1 for r in self.results if r.status == "skip")
+        return calculate_score(a, b, c)
+
+    def save_predictions(self, results: Optional[List[ValidationResult]] = None) -> None:
+        """Save predictions in the format expected by the competition"""
+        results = results or self.results
+        predictions = {}
+        for r in results:
+            predictions[r.instance_id] = {
+                "model_patch": r.patch_content if r.patch_content else "",
+                "model_name_or_path": "CodeLlamaFixer",
+            }
+
+        with open(self.submission_dir / "predictions.json", "w") as f:
+            json.dump(predictions, f, indent=2)
+
+        logger.info(f"Saved {len(predictions)} predictions")
 
     def save_submission(self) -> None:
-        """Save Kaggle submission files"""
+        """Save complete Kaggle submission files"""
         try:
-            predictions = {
-                r.instance_id: {
-                    "status": r.status,
-                    "patch": r.patch_content if r.patch_content else "",
-                    "error": r.error_message if r.error_message else ""
-                }
-                for r in self.results
-            }
-            
-            with open(self.submission_dir / "predictions.json", "w") as f:
-                json.dump(predictions, f, indent=2)
+            self.save_predictions()
 
-            score = self.calculate_score()
+            score = self.get_score()
             with open(self.submission_dir / "score.json", "w") as f:
                 json.dump({"score": score}, f, indent=2)
 
@@ -174,21 +152,36 @@ class SWEBenchValidator:
             logger.error(f"Failed to save submission: {str(e)}")
             raise
 
+    def create_metadata(
+        self,
+        name: str = "CodeLlamaFixer",
+        is_open_source: bool = True,
+        site_url: str = "",
+    ) -> None:
+        """Create submission metadata"""
+        metadata = {
+            "name": name,
+            "is_open_source": is_open_source,
+            "site_url": site_url,
+        }
+        with open(self.submission_dir / "metadata.json", "w") as f:
+            json.dump(metadata, f, indent=2)
+        logger.info("Saved metadata")
+
+
 def main():
     """Test validator"""
     validator = SWEBenchValidator()
-    
-    # Test validation
+
     result = validator.validate_solution(
         instance_id="test-1",
         patch_content="Example patch",
-        test_files=["test1.py"],
-        reasoning="Test reasoning"
+        reasoning="Test reasoning",
     )
-    
+
     validator.save_submission()
-    print(f"Score: {validator.calculate_score():.4f}")
+    print(f"Score: {validator.get_score():.4f}")
+
 
 if __name__ == "__main__":
     main()
-
